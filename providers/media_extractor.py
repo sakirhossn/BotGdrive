@@ -254,6 +254,49 @@ class MediaExtractorProvider(BaseProvider):
             return "Vimeo (Public Video)"
         return "Public Media Host"
 
+    _NO_FORMATS_MSG = (
+        "No video formats found. Your server's yt-dlp is an older version (2024.10.22) "
+        "because Python is version 3.8 (<3.9).\n\n"
+        "💡 To upgrade yt-dlp on Ubuntu VPS, run:\n"
+        "sudo wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /usr/local/bin/yt-dlp && sudo chmod a+rx /usr/local/bin/yt-dlp\n"
+        "sudo systemctl restart botgdrive"
+    )
+
+    @staticmethod
+    def _clean_yt_dlp_error(exc: Exception) -> str:
+        """Return a plain-text yt-dlp error message with ANSI codes stripped."""
+        return re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).strip()
+
+    def _classify_download_error(
+        self,
+        exc: Exception,
+        host: str,
+        default_error_cls: type[Exception] = ValueError,
+    ) -> Exception:
+        """Map yt-dlp DownloadError text to an accurate, user-facing exception."""
+        clean_exc = self._clean_yt_dlp_error(exc)
+        err_msg = clean_exc.lower()
+        platform_name = self._get_platform_name(host)
+
+        if re.search(r"\b(?:drm|widevine|encrypted)\b", err_msg):
+            return PermissionError("This media is DRM-protected and cannot be extracted.")
+        if re.search(
+            r"\b(?:age[- ]?restricted|age[- ]?gate|confirm your age|sign in to confirm your age|inappropriate for some users)\b",
+            err_msg,
+        ):
+            return PermissionError(
+                f"This media is age-restricted and requires an account to access.\n\nDetails: {clean_exc}"
+            )
+        if re.search(r"\b(?:private|login|sign in|logged[- ]?in|cookies?|account|rate[- ]?limit)\b", err_msg):
+            return PermissionError(
+                f"This media requires private login or is set to private by its owner.\n\nDetails: {clean_exc}"
+            )
+        if re.search(r"\b(?:unavailable|deleted|not available|does not exist)\b", err_msg):
+            return ValueError(
+                f"This media is unavailable or has been removed on {platform_name}.\n\nDetails: {clean_exc}"
+            )
+        return default_error_cls(f"Media extraction failed: {clean_exc}")
+
     def probe(self, url: str, timeout: float = 12.0) -> ProviderMetadata:
         """Inspect media URL and extract title, estimated size, and format without downloading."""
         if not HAS_YT_DLP:
@@ -315,26 +358,12 @@ class MediaExtractorProvider(BaseProvider):
 
         except yt_dlp.utils.DownloadError as exc:
             err_msg = str(exc).lower()
-            if "unavailable" in err_msg or "deleted" in err_msg or "not available" in err_msg or "does not exist" in err_msg:
-                raise ValueError("This video is unavailable or has been deleted by its uploader on YouTube.") from exc
-            if "drm" in err_msg or "widevine" in err_msg or "encrypted" in err_msg:
-                raise PermissionError("This media is DRM-protected and cannot be extracted.") from exc
-            if "private" in err_msg or "login" in err_msg or "sign in" in err_msg or "account" in err_msg:
-                raise PermissionError("This media requires private login or is set to private by its owner.") from exc
-            if "age" in err_msg:
-                raise PermissionError("This media is age-restricted and requires an account to access.") from exc
             if "no video formats" in err_msg or "no formats" in err_msg:
                 cli_res = self._probe_via_cli(url, timeout)
                 if cli_res:
                     return cli_res
-                raise ValueError(
-                    "No video formats found. Your server's yt-dlp is an older version (2024.10.22) "
-                    "because Python is version 3.8 (<3.9).\n\n"
-                    "💡 To upgrade yt-dlp on Ubuntu VPS, run:\n"
-                    "sudo wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /usr/local/bin/yt-dlp && sudo chmod a+rx /usr/local/bin/yt-dlp\n"
-                    "sudo systemctl restart botgdrive"
-                ) from exc
-            raise ValueError(f"Media extraction failed: {exc}") from exc
+                raise ValueError(self._NO_FORMATS_MSG) from exc
+            raise self._classify_download_error(exc, host, default_error_cls=ValueError) from exc
         except Exception as exc:
             logger.exception("Unexpected error during media probe for %s: %s", url, exc)
             raise ValueError(f"Could not inspect media link: {exc}") from exc
@@ -436,12 +465,6 @@ class MediaExtractorProvider(BaseProvider):
 
         except yt_dlp.utils.DownloadError as exc:
             err_msg = str(exc).lower()
-            if "unavailable" in err_msg or "deleted" in err_msg or "not available" in err_msg or "does not exist" in err_msg:
-                raise ValueError("This video is unavailable or has been deleted by its uploader on YouTube.") from exc
-            if "drm" in err_msg or "widevine" in err_msg:
-                raise PermissionError("This media is DRM-protected and cannot be downloaded.") from exc
-            if "private" in err_msg or "login" in err_msg or "sign in" in err_msg:
-                raise PermissionError("This media requires private login or is set to private by its owner.") from exc
             if "no video formats" in err_msg or "no formats" in err_msg:
                 cli_res = self._download_via_cli(
                     url=url,
@@ -453,11 +476,5 @@ class MediaExtractorProvider(BaseProvider):
                 )
                 if cli_res:
                     return cli_res
-                raise ValueError(
-                    "No video formats found. Your server's yt-dlp is an older version (2024.10.22) "
-                    "because Python is version 3.8 (<3.9).\n\n"
-                    "💡 To upgrade yt-dlp on Ubuntu VPS, run:\n"
-                    "sudo wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /usr/local/bin/yt-dlp && sudo chmod a+rx /usr/local/bin/yt-dlp\n"
-                    "sudo systemctl restart botgdrive"
-                ) from exc
-            raise IOError(f"Media extraction failed: {exc}") from exc
+                raise ValueError(self._NO_FORMATS_MSG) from exc
+            raise self._classify_download_error(exc, host, default_error_cls=IOError) from exc

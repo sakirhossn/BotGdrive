@@ -333,6 +333,57 @@ class TestMediaExtractorProvider(unittest.TestCase):
                 self.provider.probe("https://www.youtube.com/watch?v=private_video")
             self.assertIn("private login", str(ctx.exception))
 
+    def test_probe_age_substring_false_positive_avoided(self) -> None:
+        """Verify errors containing 'webpage' or 'message' are not mislabeled as age-restricted."""
+        import yt_dlp
+
+        mock_ydl_instance = MagicMock()
+        mock_ydl_instance.extract_info.side_effect = yt_dlp.utils.DownloadError(
+            "Unable to extract webpage video data; please report this issue."
+        )
+        mock_ydl_class = MagicMock()
+        mock_ydl_class.return_value.__enter__.return_value = mock_ydl_instance
+
+        with patch("yt_dlp.YoutubeDL", mock_ydl_class):
+            with self.assertRaises(ValueError) as ctx:
+                self.provider.probe("https://www.instagram.com/reel/abc123/")
+            self.assertNotIn("age-restricted", str(ctx.exception))
+            self.assertIn("Unable to extract webpage video data", str(ctx.exception))
+
+    def test_probe_true_age_restricted_error(self) -> None:
+        """Verify actual age-restriction errors raise PermissionError with details."""
+        import yt_dlp
+
+        mock_ydl_instance = MagicMock()
+        mock_ydl_instance.extract_info.side_effect = yt_dlp.utils.DownloadError(
+            "Sign in to confirm your age. This video may be inappropriate for some users."
+        )
+        mock_ydl_class = MagicMock()
+        mock_ydl_class.return_value.__enter__.return_value = mock_ydl_instance
+
+        with patch("yt_dlp.YoutubeDL", mock_ydl_class):
+            with self.assertRaises(PermissionError) as ctx:
+                self.provider.probe("https://www.youtube.com/watch?v=age_video")
+            self.assertIn("age-restricted", str(ctx.exception))
+            self.assertIn("confirm your age", str(ctx.exception))
+
+    def test_probe_instagram_rate_limit_or_login_error(self) -> None:
+        """Verify Instagram rate-limit/login errors are not mislabeled as deleted on YouTube."""
+        import yt_dlp
+
+        mock_ydl_instance = MagicMock()
+        mock_ydl_instance.extract_info.side_effect = yt_dlp.utils.DownloadError(
+            "[Instagram] DgWsY6Zz9li: Requested content is not available, rate-limit reached or login required."
+        )
+        mock_ydl_class = MagicMock()
+        mock_ydl_class.return_value.__enter__.return_value = mock_ydl_instance
+
+        with patch("yt_dlp.YoutubeDL", mock_ydl_class):
+            with self.assertRaises(PermissionError) as ctx:
+                self.provider.probe("https://www.instagram.com/reel/DgWsY6Zz9li/")
+            self.assertIn("private login", str(ctx.exception))
+            self.assertIn("rate-limit reached or login required", str(ctx.exception))
+
     def test_download_media_mock(self) -> None:
         """Verify media download hooks progress and returns DownloadResult."""
         with tempfile.TemporaryDirectory() as tmpdir:
