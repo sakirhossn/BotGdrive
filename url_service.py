@@ -37,6 +37,33 @@ _PENDING_TASKS: Dict[str, Dict[str, Any]] = {}
 PENDING_TASK_TTL: float = 900.0  # 15 minutes
 
 
+def extract_urls_from_text(raw_text: str) -> list[str]:
+    """Extract unique HTTP/HTTPS URLs from raw text or a .txt link list, preserving order."""
+    if not raw_text:
+        return []
+    matches = re.findall(r"https?://[^\s<>\"'\x00-\x1f]+", raw_text)
+    seen: set[str] = set()
+    urls: list[str] = []
+    for raw in matches:
+        cleaned = raw.rstrip(",;.")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
+
+
+def extract_filename_hint(raw_url: str) -> str:
+    """Return a quick display filename hint from a URL path without making a network request."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+        name = urllib.parse.unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+        if name:
+            return name
+        return parsed.netloc or raw_url
+    except Exception:
+        return raw_url
+
+
 def normalize_provider_url(raw_url: str) -> Tuple[str, Optional[str]]:
     """Transform known public hosting links to direct downloadable streams.
 

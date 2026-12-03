@@ -108,6 +108,9 @@ def create_app() -> Client:
     app.on_message(filters.command("search") & filters.private & filters.incoming)(handlers.search_command)
     app.on_message(filters.command("delete") & filters.private & filters.incoming)(handlers.delete_command)
     app.on_message(filters.command(["url", "download", "dl"]) & filters.private & filters.incoming)(handlers.url_command)
+    app.on_message(filters.command(["batch", "grouplink", "batchurl", "txtlinks"]) & filters.private & filters.incoming)(
+        handlers.batch_command
+    )
     app.on_message(filters.command("settoken") & filters.private & filters.incoming)(handlers.settoken_command)
     app.on_message(filters.command(["reloadcommands", "reload_commands"]) & filters.private & filters.incoming)(
         handlers.reloadcommands_command
@@ -135,7 +138,7 @@ def create_app() -> Client:
     app.on_message(
         filters.text
         & filters.incoming
-        & ~filters.command(["start", "help", "status", "list", "browse", "folders", "folder", "setfolder", "mkdir", "search", "delete", "url", "download", "dl", "settoken", "reloadcommands", "reload_commands", "cancel", "getfile", "link", "links", "upload", "save"])
+        & ~filters.command(["start", "help", "status", "list", "browse", "folders", "folder", "setfolder", "mkdir", "search", "delete", "url", "download", "dl", "batch", "grouplink", "batchurl", "txtlinks", "settoken", "reloadcommands", "reload_commands", "cancel", "getfile", "link", "links", "upload", "save"])
         & filters.private
     )(handlers.text_handler)
 
@@ -149,6 +152,7 @@ async def set_menu_commands(app: Client) -> None:
             BotCommand("start", "🏠 Open main dashboard menu"),
             BotCommand("url", "🔗 Download file/media from public link"),
             BotCommand("download", "📥 Download from link (/download <url>)"),
+            BotCommand("batch", "📦 Batch upload from .txt file or multiple links"),
             BotCommand("list", "📂 Browse Google Drive files & folders"),
             BotCommand("folders", "🗂️ View folder hierarchy & structure"),
             BotCommand("setfolder", "🎯 Select upload destination folder"),
