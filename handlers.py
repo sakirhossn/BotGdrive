@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 TRANSFER_SEMAPHORE = asyncio.Semaphore(config.MAX_CONCURRENT_URL_DOWNLOADS)
 _QUEUE_COUNT = 0
 _ACTIVE_TRANSFER: Dict[str, Any] = {}
+_STOPPED_BATCHES: set[str] = set()
+BATCH_MAX_TXT_BYTES = 5 * 1024 * 1024  # 5 MB limit for .txt link files
 
 
 async def is_authorized_user(client: Client, message: Message) -> bool:
@@ -108,18 +110,21 @@ def build_main_menu(user_id: int, user_first_name: str = "User") -> tuple[str, I
             ],
             [
                 InlineKeyboardButton("🔗 Download from URL", callback_data="act:url_prompt"),
+                InlineKeyboardButton("📦 Batch .txt / Links", callback_data="act:batch_prompt"),
+            ],
+            [
                 InlineKeyboardButton("➕ Create Folder", callback_data="act:mkdir"),
-            ],
-            [
                 InlineKeyboardButton("🗂️ Folder Hierarchy", callback_data="act:folders"),
+            ],
+            [
                 InlineKeyboardButton("🔎 Search Files", callback_data="act:search"),
-            ],
-            [
                 InlineKeyboardButton("🗑 Delete Items", callback_data="act:delete_menu"),
-                InlineKeyboardButton("📊 System Status", callback_data="act:status"),
             ],
             [
+                InlineKeyboardButton("📊 System Status", callback_data="act:status"),
                 InlineKeyboardButton("📤 Group Sharing Info", callback_data="act:group_info"),
+            ],
+            [
                 InlineKeyboardButton("📖 Help & Guide", callback_data="act:help"),
             ],
         ]
@@ -249,6 +254,7 @@ async def help_command(client: Client, message: Message) -> None:
         "<b>Private Chat Commands:</b>\n"
         "• /start — Open main dashboard menu\n"
         "• /url or /download &lt;link&gt; — Download from a public file link directly to Drive\n"
+        "• /batch or /grouplink — Batch upload all links from a <code>.txt</code> file or multi-link message\n"
         "• /list or /browse — Explore Drive folders & files\n"
         "• /folders or /folder — View folder hierarchy & structure\n"
         "• /setfolder &lt;name&gt; — Pick destination folder for your uploads\n"
@@ -1141,6 +1147,89 @@ def _build_url_confirmation_card(task_id: str, task: Dict[str, Any]) -> tuple[st
     return card, InlineKeyboardMarkup(buttons)
 
 
+async def _safe_edit_message(
+    msg: Message,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    disable_web_page_preview: bool = True,
+) -> None:
+    """Edit a Telegram message while gracefully handling FloodWait and MessageNotModified."""
+    try:
+        await msg.edit_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=disable_web_page_preview,
+        )
+    except FloodWait as fw:
+        await asyncio.sleep(fw.value)
+        try:
+            await msg.edit_text(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=disable_web_page_preview,
+            )
+        except Exception:
+            pass
+    except MessageNotModified:
+        pass
+    except Exception as exc:
+        logger.debug("Message edit error: %s", exc)
+
+
+def _build_batch_prompt_text() -> str:
+    """Return instructional prompt for /batch and /grouplink."""
+    return (
+        "📦 <b>Batch Upload from .txt File or Multiple Links</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Send any of the following:\n"
+        "• Attach a <code>.txt</code> file containing links (one or more per line)\n"
+        "• Paste multiple <code>http://</code> / <code>https://</code> links in one message\n"
+        "• Or reply <code>/batch</code> (or <code>/grouplink</code>) to an existing <code>.txt</code> file or link list\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💡 <i>All available files will be downloaded & uploaded sequentially to your selected Drive folder. "
+        "Send /cancel to abort.</i>"
+    )
+
+
+def _build_batch_confirmation_card(batch_id: str, batch_task: Dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the confirmation card and inline keyboard for a batch link upload."""
+    urls: List[str] = batch_task.get("urls", [])
+    total = len(urls)
+    source_label = batch_task.get("source_label", "Link List")
+    target_name = batch_task.get("target_name", "Root")
+
+    preview_lines = []
+    for idx, url in enumerate(urls[:5], start=1):
+        hint = utils.truncate_button_text(url_service.extract_filename_hint(url), 42)
+        preview_lines.append(f"  {idx}. <code>{html.escape(hint)}</code>")
+    if total > 5:
+        preview_lines.append(f"  <i>...and {total - 5} more file(s)</i>")
+    preview_block = "\n".join(preview_lines)
+
+    buttons = [
+        [InlineKeyboardButton(f"📥 Upload All ({total} links) to Drive", callback_data=f"act:batch_dl:{batch_id}")],
+        [
+            InlineKeyboardButton("📂 Choose Drive Folder", callback_data="nav:select_mode:root"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"act:batch_cancel:{batch_id}"),
+        ],
+    ]
+
+    card = (
+        "📦 <b>Batch Link List Ready</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📄 <b>Source:</b> <code>{html.escape(source_label)}</code>\n"
+        f"🔗 <b>Links Detected:</b> <b>{total}</b>\n"
+        f"📁 <b>Target Folder:</b> <code>{html.escape(target_name)}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Preview:</b>\n{preview_block}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💡 <i>Files will download & upload one-by-one. Unavailable/expired links will be skipped automatically.</i>"
+    )
+    return card, InlineKeyboardMarkup(buttons)
+
+
 # ---------------- CALLBACK QUERY HANDLER ---------------- #
 
 async def callback_handler(client: Client, callback: CallbackQuery) -> None:
@@ -1629,6 +1718,40 @@ async def callback_handler(client: Client, callback: CallbackQuery) -> None:
         )
         return
 
+    # Batch Downloader Prompt from Main Menu
+    if data == "act:batch_prompt":
+        state_manager.set_user_action(user_id, {"action": "awaiting_batch_links"})
+        await callback.answer()
+        await callback.message.reply_text(_build_batch_prompt_text(), parse_mode=ParseMode.HTML)
+        return
+
+    # Batch Downloader Cancel (before starting)
+    if data.startswith("act:batch_cancel:"):
+        batch_id = data.split(":", 2)[2]
+        url_service.pop_pending_task(batch_id)
+        await _safe_edit_message(callback.message, "❌ <b>Batch transfer canceled.</b>")
+        await callback.answer("Canceled.")
+        return
+
+    # Batch Downloader Stop (while running)
+    if data.startswith("act:batch_stop:"):
+        batch_id = data.split(":", 2)[2]
+        _STOPPED_BATCHES.add(batch_id)
+        await callback.answer("Stopping batch after current file completes...", show_alert=False)
+        return
+
+    # Batch Downloader Execute
+    if data.startswith("act:batch_dl:"):
+        batch_id = data.split(":", 2)[2]
+        batch_task = url_service.pop_pending_task(batch_id)
+        if not batch_task or batch_task.get("type") != "batch":
+            await callback.answer("❌ This batch request has expired. Please re-send your .txt file or links.", show_alert=True)
+            return
+
+        await callback.answer("Starting batch transfer...")
+        await _run_batch_job(client, callback, batch_id, batch_task)
+        return
+
     # URL Downloader Cancel
     if data.startswith("act:url_cancel:"):
         task_id = data.split(":", 2)[2]
@@ -2025,16 +2148,438 @@ async def url_command(client: Client, message: Message) -> None:
     await handle_incoming_url(client, message, url, custom_filename=custom_filename)
 
 
+def _is_supported_batch_document(doc: Any) -> bool:
+    """Return True if the Telegram document looks like a .txt / plain-text link list."""
+    file_name = (getattr(doc, "file_name", None) or "").lower()
+    mime_type = (getattr(doc, "mime_type", None) or "").lower()
+    if file_name.endswith((".txt", ".urls", ".list", ".log", ".csv")):
+        return True
+    if mime_type.startswith("text/"):
+        return True
+    return False
+
+
+async def _present_batch_confirmation(message: Message, urls: List[str], source_label: str) -> None:
+    """Store a pending batch job and display the confirmation card."""
+    user = message.from_user
+    target_id, target_name = state_manager.get_upload_folder(user.id)
+    batch_id = uuid.uuid4().hex[:8]
+    batch_data: Dict[str, Any] = {
+        "type": "batch",
+        "urls": urls,
+        "source_label": source_label,
+        "target_id": target_id,
+        "target_name": target_name,
+        "user_id": user.id,
+    }
+    url_service.store_pending_task(batch_id, batch_data)
+    card, markup = _build_batch_confirmation_card(batch_id, batch_data)
+    await message.reply_text(card, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def handle_batch_document(
+    client: Client,
+    doc_message: Message,
+    reply_target: Optional[Message] = None,
+) -> None:
+    """Parse URLs from an attached .txt document and present a batch upload confirmation card."""
+    target_msg = reply_target or doc_message
+    doc = doc_message.document
+    if not doc or not _is_supported_batch_document(doc):
+        await target_msg.reply_text(
+            "❌ <b>Unsupported File Type:</b> Please attach a <code>.txt</code> file containing HTTP/HTTPS links.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    file_size = getattr(doc, "file_size", 0) or 0
+    if file_size > BATCH_MAX_TXT_BYTES:
+        await target_msg.reply_text(
+            f"❌ <b>Text File Too Large:</b> Maximum supported link-list size is {utils.format_file_size(BATCH_MAX_TXT_BYTES)}.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    wait_msg = await target_msg.reply_text("📄 <b>Reading links from file...</b>", parse_mode=ParseMode.HTML)
+    try:
+        downloaded = await doc_message.download(in_memory=True)
+        raw_bytes = bytes(downloaded.getbuffer())
+        try:
+            raw_text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raw_text = raw_bytes.decode("latin-1", errors="replace")
+
+        urls = url_service.extract_urls_from_text(raw_text)
+        if not urls:
+            await _safe_edit_message(
+                wait_msg,
+                f"❌ <b>No valid HTTP/HTTPS links found</b> in <code>{html.escape(doc.file_name or 'file.txt')}</code>.",
+            )
+            return
+
+        source_label = doc.file_name or "links.txt"
+        user_id = target_msg.from_user.id
+        target_id, target_name = state_manager.get_upload_folder(user_id)
+        batch_id = uuid.uuid4().hex[:8]
+        batch_data: Dict[str, Any] = {
+            "type": "batch",
+            "urls": urls,
+            "source_label": source_label,
+            "target_id": target_id,
+            "target_name": target_name,
+            "user_id": user_id,
+        }
+        url_service.store_pending_task(batch_id, batch_data)
+        card, markup = _build_batch_confirmation_card(batch_id, batch_data)
+        await _safe_edit_message(wait_msg, card, reply_markup=markup)
+    except Exception as exc:
+        logger.exception("Failed to parse batch document: %s", exc)
+        await _safe_edit_message(wait_msg, f"❌ <b>Failed to read file:</b>\n\n<code>{html.escape(str(exc))}</code>")
+
+
+async def handle_batch_text(client: Client, message: Message, raw_text: str) -> None:
+    """Extract multiple URLs from a text message and present a batch upload confirmation card."""
+    urls = url_service.extract_urls_from_text(raw_text)
+    if not urls:
+        await message.reply_text(
+            "❌ No valid HTTP/HTTPS links detected. Send a <code>.txt</code> file, paste links, or send /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if len(urls) == 1:
+        await handle_incoming_url(client, message, urls[0])
+        return
+
+    await _present_batch_confirmation(message, urls, source_label="Pasted Link List")
+
+
+async def _send_chunked_html(client: Client, chat_id: int | str, lines: List[str], max_len: int = 3800) -> None:
+    """Send a list of HTML lines split cleanly across multiple messages if exceeding Telegram's 4096-char limit."""
+    chunk: List[str] = []
+    chunk_len = 0
+    for line in lines:
+        line_len = len(line) + 1
+        if chunk and chunk_len + line_len > max_len:
+            await client.send_message(
+                chat_id=chat_id,
+                text="\n".join(chunk),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            chunk = []
+            chunk_len = 0
+        chunk.append(line)
+        chunk_len += line_len
+    if chunk:
+        await client.send_message(
+            chat_id=chat_id,
+            text="\n".join(chunk),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+def _format_batch_status_header(
+    idx: int,
+    total: int,
+    ok_count: int,
+    fail_count: int,
+    target_name: str,
+    filename: str,
+    phase_body: str,
+) -> str:
+    """Format the live batch transfer status card."""
+    return (
+        f"📦 <b>Batch Upload in Progress ({idx}/{total})</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ <b>Uploaded:</b> {ok_count}  |  ❌ <b>Failed/Skipped:</b> {fail_count}\n"
+        f"📁 <b>Target:</b> <code>{html.escape(target_name)}</code>\n"
+        f"📄 <b>Current:</b> <code>{html.escape(filename)}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{phase_body}"
+    )
+
+
+async def _transfer_one_batch_url(
+    url: str,
+    idx: int,
+    total: int,
+    ok_count: int,
+    fail_count: int,
+    target_id: str,
+    target_name: str,
+    status_msg: Message,
+    stop_markup: InlineKeyboardMarkup,
+) -> tuple[str, int, str]:
+    """Probe, download, upload to Drive, and clean up a single URL in a batch job."""
+    hint_name = utils.sanitize_filename(url_service.extract_filename_hint(url))
+    await _safe_edit_message(
+        status_msg,
+        _format_batch_status_header(
+            idx, total, ok_count, fail_count, target_name, hint_name, "🔍 <i>Inspecting link availability...</i>"
+        ),
+        reply_markup=stop_markup,
+    )
+
+    meta = await asyncio.to_thread(url_service.probe_url, url)
+    if meta.get("is_html"):
+        raise ValueError("Link points to an HTML webpage (not a direct downloadable file)")
+
+    safe_name = utils.sanitize_filename(meta.get("filename") or hint_name)
+    file_size = int(meta.get("size_bytes") or 0)
+    mime_type = meta.get("mime_type")
+
+    if file_size > config.MAX_URL_DOWNLOAD_BYTES:
+        raise ValueError(
+            f"File size ({utils.format_file_size(file_size)}) exceeds limit ({utils.format_file_size(config.MAX_URL_DOWNLOAD_BYTES)})"
+        )
+
+    if file_size > 0:
+        is_ok, free_bytes, needed_bytes = utils.check_disk_space(file_size, config.DOWNLOADS_DIR)
+        if not is_ok:
+            raise RuntimeError(
+                f"Insufficient disk space (free: {utils.format_file_size(free_bytes)}, needed: {utils.format_file_size(needed_bytes)})"
+            )
+
+    unique_id = uuid.uuid4().hex[:8]
+    local_dest = config.DOWNLOADS_DIR / f"{unique_id}_{safe_name}"
+    dest_path: Optional[Path] = None
+    loop = asyncio.get_running_loop()
+
+    _ACTIVE_TRANSFER["filename"] = safe_name
+    _ACTIVE_TRANSFER["status"] = f"Batch {idx}/{total}: Starting..."
+
+    dl_tracker = utils.ProgressTracker(
+        action_name="📥 Downloading from URL",
+        filename=safe_name,
+        total_bytes=file_size,
+        target_folder=target_name,
+        update_interval=4.0,
+    )
+
+    def dl_progress(current: int, total_b: int) -> None:
+        pct = (current / total_b * 100) if total_b > 0 else 0
+        _ACTIVE_TRANSFER["status"] = f"Batch {idx}/{total}: {pct:.1f}%"
+        if dl_tracker.should_update():
+            body = dl_tracker.format_status(current)
+            card = _format_batch_status_header(idx, total, ok_count, fail_count, target_name, safe_name, body)
+            asyncio.run_coroutine_threadsafe(_safe_edit_message(status_msg, card, reply_markup=stop_markup), loop)
+
+    try:
+        dest_path, actual_size, detected_mime = await asyncio.to_thread(
+            url_service.stream_url_to_file,
+            url=meta.get("url") or url,
+            destination_path=local_dest,
+            progress_callback=dl_progress,
+        )
+
+        up_tracker = utils.ProgressTracker(
+            action_name="☁️ Uploading to Google Drive",
+            filename=safe_name,
+            total_bytes=actual_size,
+            target_folder=target_name,
+            update_interval=4.0,
+        )
+
+        def up_progress(current_bytes: int, total_b: int) -> None:
+            pct = (current_bytes / total_b * 100) if total_b > 0 else 0
+            _ACTIVE_TRANSFER["status"] = f"Batch {idx}/{total}: Drive upload {pct:.1f}%"
+            if up_tracker.should_update():
+                body = up_tracker.format_status(current_bytes)
+                card = _format_batch_status_header(idx, total, ok_count, fail_count, target_name, safe_name, body)
+                asyncio.run_coroutine_threadsafe(_safe_edit_message(status_msg, card, reply_markup=stop_markup), loop)
+
+        uploaded = await asyncio.to_thread(
+            drive_service.default_drive_service.upload_file,
+            local_path=dest_path,
+            filename=safe_name,
+            mime_type=detected_mime or mime_type,
+            folder_id=target_id,
+            progress_callback=up_progress,
+        )
+        final_name = uploaded.get("name", safe_name)
+        view_link = uploaded.get("webViewLink") or drive_service.default_drive_service.build_drive_link(uploaded["id"])
+        return final_name, actual_size, view_link
+    finally:
+        _ACTIVE_TRANSFER.clear()
+        try:
+            if local_dest.exists():
+                local_dest.unlink(missing_ok=True)
+            if dest_path and Path(dest_path).exists():
+                Path(dest_path).unlink(missing_ok=True)
+            for leftover in config.DOWNLOADS_DIR.glob(f"{unique_id}_*"):
+                leftover.unlink(missing_ok=True)
+        except Exception as clean_err:
+            logger.debug("Batch cleanup error for %s: %s", unique_id, clean_err)
+
+
+async def _run_batch_job(
+    client: Client,
+    callback: CallbackQuery,
+    batch_id: str,
+    batch_task: Dict[str, Any],
+) -> None:
+    """Execute sequential download + Drive upload for a list of URLs."""
+    urls: List[str] = batch_task.get("urls", [])
+    total = len(urls)
+    user_id = callback.from_user.id
+    current_target_id, current_target_name = state_manager.get_upload_folder(user_id)
+    target_id = current_target_id or batch_task.get("target_id") or config.DRIVE_FOLDER_ID
+    target_name = current_target_name or batch_task.get("target_name", "Root")
+
+    stop_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop Batch", callback_data=f"act:batch_stop:{batch_id}")]])
+    batch_start = time.time()
+    succeeded: List[tuple[str, int, str]] = []
+    failed: List[tuple[str, str]] = []
+    was_stopped = False
+
+    global _QUEUE_COUNT
+
+    try:
+        for idx, url in enumerate(urls, start=1):
+            if batch_id in _STOPPED_BATCHES:
+                was_stopped = True
+                break
+
+            hint_name = utils.sanitize_filename(url_service.extract_filename_hint(url))
+            is_queued = TRANSFER_SEMAPHORE.locked()
+            if is_queued:
+                _QUEUE_COUNT += 1
+                pos = _QUEUE_COUNT
+                await _safe_edit_message(
+                    callback.message,
+                    _format_batch_status_header(
+                        idx,
+                        total,
+                        len(succeeded),
+                        len(failed),
+                        target_name,
+                        hint_name,
+                        f"⏳ <i>Waiting in transfer queue (#{pos})...</i>",
+                    ),
+                    reply_markup=stop_markup,
+                )
+
+            async with TRANSFER_SEMAPHORE:
+                if is_queued:
+                    _QUEUE_COUNT = max(0, _QUEUE_COUNT - 1)
+                if batch_id in _STOPPED_BATCHES:
+                    was_stopped = True
+                    break
+
+                try:
+                    final_name, actual_size, view_link = await _transfer_one_batch_url(
+                        url=url,
+                        idx=idx,
+                        total=total,
+                        ok_count=len(succeeded),
+                        fail_count=len(failed),
+                        target_id=target_id,
+                        target_name=target_name,
+                        status_msg=callback.message,
+                        stop_markup=stop_markup,
+                    )
+                    succeeded.append((final_name, actual_size, view_link))
+                    try:
+                        await client.send_message(
+                            chat_id=callback.message.chat.id,
+                            text=(
+                                f"✅ <b>[{idx}/{total}] Uploaded to Drive</b>\n"
+                                f"📄 <code>{html.escape(final_name)}</code> ({utils.format_file_size(actual_size)})\n"
+                                f"🔗 <a href='{view_link}'>Open in Google Drive</a>"
+                            ),
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as notify_err:
+                        logger.debug("Batch item notification error: %s", notify_err)
+                except Exception as exc:
+                    logger.warning("Batch item %d/%d failed (%s): %s", idx, total, hint_name, exc)
+                    failed.append((hint_name, str(exc)))
+    finally:
+        _STOPPED_BATCHES.discard(batch_id)
+
+    elapsed = time.time() - batch_start
+    title = "🛑 <b>Batch Upload Stopped</b>" if was_stopped else "✅ <b>Batch Upload Finished</b>"
+    processed = len(succeeded) + len(failed)
+    summary_card = (
+        f"{title}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📁 <b>Target Folder:</b> <code>{html.escape(target_name)}</code>\n"
+        f"📊 <b>Processed:</b> {processed} / {total}\n"
+        f"✅ <b>Uploaded:</b> {len(succeeded)}\n"
+        f"❌ <b>Failed/Skipped:</b> {len(failed)}\n"
+        f"⏱️ <b>Total Time:</b> {utils.format_time(elapsed)}\n"
+        "━━━━━━━━━━━━━━━━━━━━"
+    )
+    await _safe_edit_message(callback.message, summary_card)
+
+    report_lines = [
+        f"📋 <b>Batch Summary ({len(succeeded)}/{total} Uploaded)</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if succeeded:
+        report_lines.append("<b>Uploaded Files:</b>")
+        for i, (fname, fsize, flink) in enumerate(succeeded, start=1):
+            report_lines.append(
+                f"{i}. <a href='{flink}'>{html.escape(fname)}</a> ({utils.format_file_size(fsize)})"
+            )
+    if failed:
+        report_lines.append("")
+        report_lines.append("<b>Failed / Unavailable:</b>")
+        for i, (fname, err) in enumerate(failed, start=1):
+            short_err = utils.truncate_button_text(err, 90)
+            report_lines.append(f"{i}. <code>{html.escape(fname)}</code> — <i>{html.escape(short_err)}</i>")
+
+    try:
+        await _send_chunked_html(client, callback.message.chat.id, report_lines)
+    except Exception as rep_err:
+        logger.debug("Could not send batch summary report: %s", rep_err)
+
+
+@restricted
+async def batch_command(client: Client, message: Message) -> None:
+    """Handle /batch, /grouplink, /batchurl, /txtlinks for .txt or multi-URL Drive uploads."""
+    if message.document:
+        await handle_batch_document(client, message)
+        return
+
+    if message.reply_to_message:
+        replied = message.reply_to_message
+        if replied.document:
+            await handle_batch_document(client, replied, reply_target=message)
+            return
+        reply_text = (replied.text or replied.caption or "").strip()
+        if reply_text:
+            await handle_batch_text(client, message, reply_text)
+            return
+
+    raw_text = (message.text or message.caption or "").strip()
+    body = re.sub(r"^/\S+\s*", "", raw_text, count=1).strip()
+    if body:
+        urls = url_service.extract_urls_from_text(body)
+        if urls:
+            await handle_batch_text(client, message, body)
+            return
+
+    state_manager.set_user_action(message.from_user.id, "awaiting_batch_links")
+    await message.reply_text(_build_batch_prompt_text(), parse_mode=ParseMode.HTML)
+
+
 @restricted
 async def text_handler(client: Client, message: Message) -> None:
     """Handle conversational text input (e.g. folder creation name, search query, pasted URLs, or rename)."""
     user_action = state_manager.get_user_action(message.from_user.id)
     if not user_action:
-        # Check if user sent/pasted an HTTP/HTTPS link
+        # Check if user sent/pasted one or more HTTP/HTTPS links
         text = (message.text or "").strip()
-        url_match = re.search(r"https?://[^\s]+", text)
-        if url_match:
-            matched_url = url_match.group(0)
+        urls = url_service.extract_urls_from_text(text)
+        if len(urls) > 1:
+            await handle_batch_text(client, message, text)
+            return
+        if len(urls) == 1:
+            matched_url = urls[0]
             remainder = text.replace(matched_url, "").strip()
             custom_filename = remainder if remainder else None
             await handle_incoming_url(client, message, matched_url, custom_filename=custom_filename)
@@ -2042,6 +2587,11 @@ async def text_handler(client: Client, message: Message) -> None:
         return
 
     action = user_action.get("action")
+
+    if action == "awaiting_batch_links":
+        state_manager.clear_user_action(message.from_user.id)
+        await handle_batch_text(client, message, message.text or "")
+        return
 
     if action == "awaiting_url":
         state_manager.clear_user_action(message.from_user.id)
@@ -2140,6 +2690,12 @@ async def media_handler(client: Client, message: Message) -> None:
     user = message.from_user
     if not user or user.id not in config.ALLOWED_USER_IDS:
         logger.warning("Unauthorized media upload attempt by user_id=%s", getattr(user, "id", None))
+        return
+
+    user_action = state_manager.get_user_action(user.id)
+    if user_action and user_action.get("action") == "awaiting_batch_links" and message.document:
+        state_manager.clear_user_action(user.id)
+        await handle_batch_document(client, message)
         return
 
     filename = None
